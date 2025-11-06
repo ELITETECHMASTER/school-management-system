@@ -1,0 +1,336 @@
+import { Elysia, t } from "elysia";
+import { Database } from "bun:sqlite";
+import { unlink } from "node:fs/promises";
+
+// Database setup
+const db = new Database("school.db");
+
+db.run(`
+  CREATE TABLE IF NOT EXISTS admin (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    username TEXT UNIQUE NOT NULL,
+    password TEXT NOT NULL,
+    created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+  )
+`);
+
+db.run(`
+  CREATE TABLE IF NOT EXISTS students (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    reg_no TEXT UNIQUE NOT NULL,
+    name TEXT NOT NULL,
+    class TEXT NOT NULL,
+    phone TEXT NOT NULL,
+    address TEXT NOT NULL,
+    email TEXT,
+    dob TEXT,
+    subject_scores TEXT,
+    created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+  )
+`);
+
+db.run(`
+  CREATE TABLE IF NOT EXISTS applications (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    student_name TEXT NOT NULL,
+    dob TEXT NOT NULL,
+    class TEXT NOT NULL,
+    father_name TEXT NOT NULL,
+    mother_name TEXT NOT NULL,
+    phone TEXT NOT NULL,
+    email TEXT,
+    address TEXT NOT NULL,
+    previous_school TEXT,
+    photo_path TEXT,
+    birth_certificate_path TEXT,
+    report_card_path TEXT,
+    status TEXT DEFAULT 'pending',
+    created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+  )
+`);
+
+// Seed default admin
+const existingAdmin = db.query("SELECT * FROM admin WHERE username = 'admin'").get();
+if (!existingAdmin) {
+  db.run("INSERT INTO admin (username, password) VALUES ('admin', 'admin123')");
+  console.log("Default admin created - Username: admin, Password: admin123");
+  console.log("⚠️  Please change the default password after first login!");
+}
+
+// Utils
+const root = (file: string) => Bun.file(`${import.meta.dir}/public${file}`);
+const toDate = (d?: string | number | Date) => (d ? new Date(d).toISOString().split("T")[0] : "");
+
+// App
+const app = new Elysia()
+  .get("/", async () => {
+    return new Response(Bun.file(`${import.meta.dir}/public/login.html`), {
+      headers: { "Content-Type": "text/html" },
+    });
+  })
+  .get("/admin", async () => {
+    return new Response(await root("/admin.html").text(), {
+      headers: { "Content-Type": "text/html" },
+    });
+  })
+  .get("/results", async () => {
+    return new Response(await root("/results.html").text(), {
+      headers: { "Content-Type": "text/html" },
+    });
+  })
+  .get("/admission", async () => {
+    return new Response(await root("/admission.html").text(), {
+      headers: { "Content-Type": "text/html" },
+    });
+  })
+  .get("/style.css", async () => {
+    return new Response(await root("/style.css").text(), {
+      headers: { "Content-Type": "text/css" },
+    });
+  })
+  .group("/api", (app) =>
+    app
+      // Auth
+      .post(
+        "/login",
+        async ({ body, set, cookie }) => {
+          const { username, password } = body as { username: string; password: string };
+          const user = db
+            .query("SELECT * FROM admin WHERE username = ? AND password = ?")
+            .get(username, password) as any;
+          if (user) {
+            cookie["admin_token"] = { value: `${user.id}`, httpOnly: true, path: "/" };
+            set.status = 200;
+            return { success: true, message: "Login successful" };
+          }
+          set.status = 401;
+          return { success: false, message: "Invalid credentials" };
+        },
+        { body: t.Object({ username: t.String(), password: t.String() }) }
+      )
+      .get("/logout", ({ cookie, set }) => {
+        cookie["admin_token"] = { value: "", maxAge: 0 };
+        set.status = 200;
+        return { success: true, message: "Logged out" };
+      })
+      // Protected routes
+      .guard(
+        {
+          beforeHandle: ({ cookie, set }) => {
+            if (!cookie["admin_token"] || !cookie["admin_token"].value) {
+              set.status = 401;
+              return { success: false, message: "Unauthorized" };
+            }
+          },
+        },
+        (app) =>
+          app
+            // Students
+            .get("/students", () => {
+              const students = db
+                .query("SELECT id, reg_no, name, class, phone, email, created_at FROM students ORDER BY created_at DESC")
+                .all() as any[];
+              return { success: true, data: students };
+            })
+            .get("/student", ({ query }) => {
+              const { regNo } = query as { regNo: string };
+              if (!regNo) return { success: false, message: "Registration number required" };
+              const student = db.query("SELECT * FROM students WHERE reg_no = ?").get(regNo) as any;
+              if (student) {
+                try {
+                  student.subject_scores = student.subject_scores ? JSON.parse(student.subject_scores) : {};
+                  student.dob = toDate(student.dob);
+                } catch {}
+                return { success: true, data: student };
+              }
+              return { success: false, message: "Student not found" };
+            })
+            .post(
+              "/student",
+              async ({ body, set }) => {
+                const {
+                  regNo, name, class: cls, phone, address, email, dob, subjectScores
+                } = body as {
+                  regNo: string;
+                  name: string;
+                  class: string;
+                  phone: string;
+                  address?: string;
+                  email?: string;
+                  dob?: string;
+                  subjectScores?: string;
+                };
+
+                if (!regNo || !name || !cls || !phone) {
+                  set.status = 400;
+                  return { success: false, message: "Please fill all required fields" };
+                }
+                const existing = db.query("SELECT id FROM students WHERE reg_no = ?").get(regNo) as any;
+                if (existing) {
+                  set.status = 400;
+                  return { success: false, message: "Registration number already exists" };
+                }
+
+                let subjectScoresJson: string | null = null;
+                if (subjectScores) {
+                  try {
+                    const parsed = JSON.parse(subjectScores);
+                    subjectScoresJson = JSON.stringify(parsed);
+                  } catch {
+                    set.status = 400;
+                    return { success: false, message: "Invalid subject scores format" };
+                  }
+                }
+
+                db.run(
+                  `INSERT INTO students (reg_no, name, class, phone, address, email, dob, subject_scores)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+                  [regNo, name, cls, phone, address ?? null, email ?? null, dob ?? null, subjectScoresJson]
+                );
+                set.status = 201;
+                return { success: true, message: "Student added successfully" };
+              },
+              { body: t.Object({
+                regNo: t.String(),
+                name: t.String(),
+                class: t.String(),
+                phone: t.String(),
+                address: t.Optional(t.String()),
+                email: t.Optional(t.String()),
+                dob: t.Optional(t.String()),
+                subjectScores: t.Optional(t.String()),
+              }) }
+            )
+            .put(
+              "/student/:id",
+              async ({ params, body, set }) => {
+                const { id } = params;
+                const {
+                  regNo, name, class: cls, phone, address, email, dob, subjectScores
+                } = body as {
+                  regNo?: string;
+                  name?: string;
+                  class?: string;
+                  phone?: string;
+                  address?: string;
+                  email?: string;
+                  dob?: string;
+                  subjectScores?: string;
+                };
+
+                const student = db.query("SELECT id FROM students WHERE id = ?").get(id) as any;
+                if (!student) {
+                  set.status = 404;
+                  return { success: false, message: "Student not found" };
+                }
+
+                let subjectScoresJson: string | null | undefined = undefined;
+                if (subjectScores !== undefined) {
+                  if (subjectScores) {
+                    try {
+                      const parsed = JSON.parse(subjectScores);
+                      subjectScoresJson = JSON.stringify(parsed);
+n                    } catch {
+                      set.status = 400;
+                      return { success: false, message: "Invalid subject scores format" };
+                    }
+                  } else {
+                    subjectScoresJson = null;
+                  }
+                }
+
+                const sets: string[] = [];
+                const vals: any[] = [];
+
+                if (regNo !== undefined) { sets.push("reg_no = ?"); vals.push(regNo); }
+                if (name !== undefined) { sets.push("name = ?"); vals.push(name); }
+                if (cls !== undefined) { sets.push("class = ?"); vals.push(cls); }
+                if (phone !== undefined) { sets.push("phone = ?"); vals.push(phone); }
+                if (address !== undefined) { sets.push("address = ?"); vals.push(address || null); }
+                if (email !== undefined) { sets.push("email = ?"); vals.push(email || null); }
+                if (dob !== undefined) { sets.push("dob = ?"); vals.push(dob || null); }
+                if (subjectScoresJson !== undefined) { sets.push("subject_scores = ?"); vals.push(subjectScoresJson); }
+
+                if (sets.length === 0) {
+                  set.status = 400;
+                  return { success: false, message: "No fields to update" };
+                }
+
+                vals.push(id);
+                db.run(`UPDATE students SET ${sets.join(", ")} WHERE id = ?`, vals);
+                return { success: true, message: "Student updated successfully" };
+              },
+              { body: t.Object({
+                regNo: t.Optional(t.String()),
+                name: t.Optional(t.String()),
+                class: t.Optional(t.String()),
+                phone: t.Optional(t.String()),
+                address: t.Optional(t.String()),
+                email: t.Optional(t.String()),
+                dob: t.Optional(t.String()),
+                subjectScores: t.Optional(t.String()),
+              }) }
+            )
+            .delete("/student/:id", async ({ params, set }) => {
+              const { id } = params;
+              const student = db.query("SELECT id FROM students WHERE id = ?").get(id) as any;
+              if (!student) {
+                set.status = 404;
+                return { success: false, message: "Student not found" };
+              }
+              db.run("DELETE FROM students WHERE id = ?", id);
+              return { success: true, message: "Student deleted successfully" };
+            })
+            // Applications
+            .get("/applications", () => {
+              const applications = db
+                .query("SELECT * FROM applications ORDER BY created_at DESC")
+                .all();
+              return { success: true, data: applications };
+            })
+            .post("/application/:id/status", async ({ params, body, set }) => {
+              const { id } = params;
+              const { status } = body as { status: string };
+              if (!["pending", "approved", "rejected"].includes(status)) {
+                set.status = 400;
+                return { success: false, message: "Invalid status" };
+              }
+              const a = db.query("SELECT id FROM applications WHERE id = ?").get(id) as any;
+              if (!a) {
+                set.status = 404;
+                return { success: false, message: "Application not found" };
+              }
+              db.run("UPDATE applications SET status = ? WHERE id = ?", [status, id]);
+              return { success: true, message: "Application status updated" };
+            }, { body: t.Object({ status: t.String() }) })
+      )
+      // Public application submission (with file upload)
+      .post(
+        "/apply",
+        async ({ body, set }) => {
+          const data: any = body;
+
+          const {
+            studentName, dob, class: cls, fatherName, motherName, phone, email, address, previousSchool
+          } = data;
+
+          if (!studentName || !dob || !cls || !fatherName || !motherName || !phone || !address) {
+            set.status = 400;
+            return { success: false, message: "Please fill all required fields" };
+          }
+
+          let photoPath: string | null = null;
+          let birthPath: string | null = null;
+          let reportPath: string | null = null;
+
+          const allowed = ["image/jpeg", "image/jpg", "image/png", "application/pdf"];
+          const ensureDir = async () => {
+            try {
+              await Bun.$`mkdir -p ./uploads`;
+            } catch {}
+          };
+          const saveFile = async (file: File) => {
+            if (!allowed.includes(file.type)) throw new Error("Invalid file type: " + file.type);
+            await ensureDir();
+            const buffer = Buffer.from(await file.arrayBuffer());
+            const path = `./uploads/${Date.now()}_${file.name.replace(/
